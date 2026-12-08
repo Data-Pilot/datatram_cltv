@@ -5,3 +5,4 @@ recommendation_downloads/
 .ipynb_checkpoints/
 __pycache__/
 *.pyc
+logs/

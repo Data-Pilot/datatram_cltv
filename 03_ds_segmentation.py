@@ -324,7 +324,11 @@ def get_clickhouse_client(database):
     )
 
 # %%
-## List of tenants with Shopify connection status 'connected'
+## List of tenants with a connected commerce source (Shopify or BlinkCo)
+
+# The commerce sources these pipelines read orders and customers from
+# (data_sources.source_id -> name). A tenant can connect many sources; only these count.
+COMMERCE_SOURCES = {1: 'shopify', 8: 'blinkco'}
 
 # --- Establish connection ---
 conn = psycopg2.connect(
@@ -340,29 +344,153 @@ conn = psycopg2.connect(
 query = f'''
 SELECT
     t.tenant_id,
-    t.tenant_name,
     REPLACE(t.tenant_name, ' ', '_') || '_' || t.tenant_id AS schema_name,
-    t.created_at,
-    tp.source_connection_status AS shopify_connection_status
+    tp.source_id,
+    -- the source's own time zone first, then the tenant's
+    COALESCE(NULLIF(tp.timezone_name, ''), NULLIF(t.timezone, '')) AS timezone
 FROM "{PG_SCHEMA}".tenants t
-LEFT JOIN "{PG_SCHEMA}".tenant_properties tp
+JOIN "{PG_SCHEMA}".tenant_properties tp
     ON tp.tenant_id = t.tenant_id
-   AND tp.source_id = (
-        SELECT source_id
-        FROM "{PG_SCHEMA}".data_sources
-        WHERE source_id = 1
-   );
+WHERE tp.source_id IN ({', '.join(str(s) for s in COMMERCE_SOURCES)})
+  AND tp.source_connection_status = 'connected';
 '''
 
 tenants = pd.read_sql_query(query, conn)
 
 conn.close()
 
-tenants = tenants[tenants['shopify_connection_status'] == 'connected'].copy()
-tenants = list(dict.fromkeys(tenants['schema_name'].tolist()))  # tenant_properties can hold duplicate rows (seen in prod)
+# tenant_properties can hold duplicate rows (seen in prod)
+tenants = tenants.drop_duplicates(['schema_name', 'source_id'])
+# {schema_name: 'shopify' | 'blinkco'}; a tenant with both gets e.g. 'blinkco+shopify'
+# and is failed in the main loop until its two customer bases can be merged.
+TENANT_SOURCE = {db: '+'.join(sorted(COMMERCE_SOURCES[s] for s in ids))
+                 for db, ids in tenants.groupby('schema_name', sort=False)['source_id']}
+tenants = list(TENANT_SOURCE)
 
-print(f"Found {len(tenants)} tenants with Shopify connection status 'connected'.")
-print(tenants)
+print(f"Found {len(tenants)} tenants with a connected commerce source.")
+print(TENANT_SOURCE)
+
+# %%
+## BlinkCo source: one cleaned order table, built in memory
+
+import re
+
+# A BlinkCo order carries no customer id, so a customer is identified by the
+# phone number on the order. blinkco_order_list_transformed has one row per
+# order LINE with the order's fields (total, status, ...) repeated on every
+# line: order-level values are taken once per order, never summed over lines.
+BLINKCO_ORDERS = 'blinkco_order_list_transformed'
+BLINKCO_CARTS = 'blinkco_abandoned_carts_transformed'
+BLINKCO_MENU = 'blinkco_menu_transformed'
+BLINKCO_PLACEHOLDER_EMAIL = '@blinkco.io'  # filled in by BlinkCo when the customer gives no email
+BLINKCO_TEST_REASON = 'test order'         # reject_reason of test orders (compared in lower case)
+BLINKCO_REQUIRED_COLS = ['order_id', 'customer_name', 'customer_phone', 'status', 'reject_reason',
+                         'order_time', 'total', 'item_id', 'item_quantity', 'inserted_at']
+BLINKCO_OPTIONAL_COLS = ['customer_email', 'total_discount_amount', 'promo_discount', 'channel']
+BLINKCO_ORDER_LEVEL = ['order_id', 'customer_id', 'customer_name', 'phone', 'email',
+                       'order_time', 'status', 'total', 'discount', 'channel']
+BLINKCO_EMAIL_RE = r'^[^@\s]+@[^@\s]+\.[^@\s]+$'
+
+
+def blinko_phone_id(phone):
+    """Customer id from a phone number: its digits as an integer, so it fits the
+    UInt64 id columns. Local Pakistani formats (03..., 3...) become 92... so a
+    number always gets the same id. None if there aren't 7-15 digits."""
+    digits = re.sub(r'\D', '', '' if phone is None else str(phone))
+    if digits.startswith('00'):
+        digits = digits[2:]
+    if len(digits) == 11 and digits.startswith('03'):
+        digits = '92' + digits[1:]
+    elif len(digits) == 10 and digits.startswith('3'):
+        digits = '92' + digits
+    return int(digits) if 7 <= len(digits) <= 15 else None
+
+
+def blinko_naive_utc(values):
+    """Timestamps as tz-naive UTC (ClickHouse stores UTC)."""
+    ts = pd.to_datetime(values)
+    return ts.dt.tz_convert('UTC').dt.tz_localize(None) if ts.dt.tz is not None else ts
+
+
+def build_blinko_table(client):
+    """The tenant's BlinkCo orders as one cleaned table: one row per order line,
+    with the order-level columns repeated (an order with no line keeps one row
+    with no item).
+    - Each order as of its latest load: order fields come from its most recent
+      row. BlinkCo leaves rows from earlier loads current (closed_at NULL), with
+      no item and an old status, so those are dropped.
+    - Test orders are dropped, and so are orders without a usable phone.
+    - customer_id = blinko_phone_id(phone); phone = '+' + those digits.
+    - email = the real email on the order; BlinkCo placeholders are blanked.
+    - order_time is tz-naive UTC; status is upper case (DELIVERED, REJECTED, ...).
+    - discount = total_discount_amount, else promo_discount; channel = sales channel."""
+    have = set(client.query_df(f"""
+        SELECT name FROM system.columns
+        WHERE database = currentDatabase() AND table = '{BLINKCO_ORDERS}'
+    """).get('name', []))
+    missing = [c for c in BLINKCO_REQUIRED_COLS if c not in have]
+    if missing:
+        raise ValueError(f"{BLINKCO_ORDERS} is missing required columns: {missing}")
+    cols = BLINKCO_REQUIRED_COLS + [c for c in BLINKCO_OPTIONAL_COLS if c in have]
+    rows = client.query_df(f"SELECT {', '.join(cols)} FROM {BLINKCO_ORDERS} WHERE closed_at IS NULL")
+    if not len(rows.columns):
+        rows = pd.DataFrame(columns=cols)
+    for c in BLINKCO_OPTIONAL_COLS:
+        if c not in rows.columns:
+            rows[c] = None
+    rows = rows.sort_values('inserted_at', kind='stable')
+
+    # Order level: the most recent row of each order
+    orders = rows.groupby('order_id', sort=False).tail(1).copy()
+    orders['status'] = orders['status'].fillna('').astype(str).str.strip().str.upper()
+    is_test = orders['reject_reason'].fillna('').astype(str).str.strip().str.lower() == BLINKCO_TEST_REASON
+    orders['customer_id'] = orders['customer_phone'].map(blinko_phone_id)
+    orders = orders[~is_test & orders['customer_id'].notna()].copy()
+    orders['customer_id'] = orders['customer_id'].astype('int64')
+    orders['phone'] = '+' + orders['customer_id'].astype(str)
+    email = orders['customer_email'].fillna('').astype(str).str.strip().str.lower()
+    real_email = email.str.match(BLINKCO_EMAIL_RE) & ~email.str.endswith(BLINKCO_PLACEHOLDER_EMAIL)
+    orders['email'] = email.where(real_email, '')
+    orders['order_time'] = blinko_naive_utc(orders['order_time'])
+    orders['total'] = pd.to_numeric(orders['total'], errors='coerce').fillna(0.0).astype(float)
+    orders['discount'] = (pd.to_numeric(orders['total_discount_amount'], errors='coerce')
+                          .fillna(pd.to_numeric(orders['promo_discount'], errors='coerce'))
+                          .fillna(0.0).astype(float))
+    orders['channel'] = orders['channel'].fillna('unknown').astype(str)
+    orders = orders[BLINKCO_ORDER_LEVEL]
+
+    # Line level: rows that carry an item, one per (order, item), latest kept
+    item = rows['item_id'].fillna('').astype(str).str.strip()
+    lines = (rows[item != ''].assign(item_id=item[item != ''])
+             .drop_duplicates(['order_id', 'item_id'], keep='last')
+             [['order_id', 'item_id', 'item_quantity']])
+
+    table = orders.merge(lines, on='order_id', how='left')
+    table['order_id'] = pd.to_numeric(table['order_id'], errors='coerce').astype('int64')
+    table['item_id'] = pd.to_numeric(table['item_id'], errors='coerce')
+    table['item_quantity'] = pd.to_numeric(table['item_quantity'], errors='coerce').fillna(0).astype(int)
+    return table.reset_index(drop=True)
+
+
+def blinko_orders(table):
+    """One row per order, with the order-level columns of `build_blinko_table`."""
+    return table.drop_duplicates('order_id')[BLINKCO_ORDER_LEVEL].reset_index(drop=True)
+
+
+def blinko_customers(orders):
+    """One row per customer (phone) from their orders: first order time as the
+    created time, the name on their latest order, their latest real email."""
+    o = orders.sort_values('order_time', kind='stable')
+    by_customer = o.groupby('customer_id')
+    customers = pd.DataFrame({
+        'created_at': by_customer['order_time'].min(),
+        'customer_name': by_customer['customer_name'].last(),
+        'phone': by_customer['phone'].first(),
+        'email': o[o['email'] != ''].groupby('customer_id')['email'].last(),
+    })
+    customers['customer_name'] = customers['customer_name'].fillna('').astype(str).str.strip()
+    customers['email'] = customers['email'].fillna('')
+    return customers.rename_axis('customer_id').reset_index()
 
 # %%
 ## Set the run date to the first day of the current month
@@ -447,13 +575,61 @@ def load_tenant_data(client, run_date):
              AND order_abandonment_completed_at IS NULL
              AND order_abandonment_created_at < '{run_date}'""",
     )
+    # Newer clickhouse-connect releases return timezone-aware timestamps; the
+    # segments compare them with plain dates, so make them naive UTC.
+    orders['order_created_at'] = blinko_naive_utc(orders['order_created_at'])
+    carts['order_abandonment_created_at'] = blinko_naive_utc(carts['order_abandonment_created_at'])
+
+    return customers, orders, carts
+
+
+def load_tenant_data_blinko(client, table, run_date):
+    """BlinkCo version of load_tenant_data, from the cleaned table of
+    build_blinko_table plus the abandoned carts. Customers are the phones whose
+    first order was before `run_date`; orders are theirs up to `run_date`, one
+    row per order. A delivered order counts as fulfilled (valid); pending,
+    accepted, dispatched and rejected orders don't. BlinkCo has no consent
+    state (build_customer_features is called with has_consent=False).
+
+    Carts: BlinkCo stores one row per cart ITEM with no cart id and no
+    "completed" flag; a cart is a phone + its created_at. Carts whose phone has
+    never ordered can't become customers here, since customers come from orders."""
+    run_ts = pd.Timestamp(run_date)
+    orders = blinko_orders(table)
+    orders = orders[orders['order_time'] < run_ts]
+    customers = pd.DataFrame({'customer_system_shopify_id': blinko_customers(orders)['customer_id'],
+                              'email_marketing_consent_state': None,
+                              'sms_marketing_consent_state': None})
+    orders = pd.DataFrame({
+        'customer_system_shopify_id': orders['customer_id'],
+        'order_system_shopify_id': orders['order_id'],
+        'order_created_at': orders['order_time'],
+        'order_fulfillment_status': orders['status'].where(orders['status'] == 'DELIVERED'),
+        'current_total_price': orders['total'],
+    }).reset_index(drop=True)
+
+    carts = pd.DataFrame(columns=['customer_system_shopify_id', 'order_abandonment_system_shopify_id',
+                                  'order_abandonment_created_at'])
+    if int(client.command(f'EXISTS TABLE {BLINKCO_CARTS}')):
+        rows = select_df(client, ['customer_phone', 'created_at'],
+                         f"FROM {BLINKCO_CARTS} WHERE closed_at IS NULL")
+        rows['created_at'] = blinko_naive_utc(rows['created_at'])
+        rows['customer_id'] = rows['customer_phone'].map(blinko_phone_id)
+        rows = rows[rows['customer_id'].notna() & (rows['created_at'] < run_ts)]
+        rows = rows.drop_duplicates(['customer_id', 'created_at'])  # one row per cart
+        carts = pd.DataFrame({
+            'customer_system_shopify_id': rows['customer_id'].astype('int64'),
+            'order_abandonment_system_shopify_id': (rows['customer_id'].astype('int64').astype(str)
+                                                    + '_' + rows['created_at'].astype(str)),
+            'order_abandonment_created_at': rows['created_at'],
+        }).reset_index(drop=True)
 
     return customers, orders, carts
 
 # %%
 ## Per-customer features shared by all segments
 
-def build_customer_features(customers, orders, carts, run_date):
+def build_customer_features(customers, orders, carts, run_date, has_consent=True):
     """One row per customer (every row of `customers`, in the same order) with
     the order and checkout aggregates the segments are built from.
 
@@ -464,6 +640,8 @@ def build_customer_features(customers, orders, carts, run_date):
       02's gross revenue.
     - "Last month" is the calendar month before run_date: [its 1st, run_date).
     - Checkouts without a customer id can't be attributed and drop out.
+    - has_consent=False (a source with no consent data, e.g. BlinkCo): nobody
+      counts as unsubscribed, since unknown consent isn't an opt-out.
     Customers with no orders/checkouts get 0 spend and counts, and NaT dates."""
     ids = customers['customer_system_shopify_id']
     last_month_start = pd.Timestamp((run_date - timedelta(days=1)).replace(day=1))
@@ -503,7 +681,7 @@ def build_customer_features(customers, orders, carts, run_date):
     # propagate NA through .eq() instead of resolving to False.
     for channel in ('email', 'sms'):
         subscribed = customers[f'{channel}_marketing_consent_state'].eq('subscribed').fillna(False)
-        features[f'{channel}_unsub'] = ~subscribed.values
+        features[f'{channel}_unsub'] = ~subscribed.values & has_consent
 
     return features
 
@@ -578,8 +756,10 @@ def print_segment_summary(segments):
 # %%
 ## Segmenting customers and writing results for every connected tenant
 
-SOURCE_TABLES = ('shopify_customers_transformed', 'shopify_orders_transformed',
-                 'shopify_abandonment_orders_transformed')
+# The source tables each commerce source needs (BlinkCo's abandoned carts are optional)
+SOURCE_TABLES = {'shopify': ('shopify_customers_transformed', 'shopify_orders_transformed',
+                             'shopify_abandonment_orders_transformed'),
+                 'blinkco': (BLINKCO_ORDERS,)}
 
 
 def write_segments(client, run_date, segments):
@@ -623,13 +803,17 @@ failed_months = []   # (tenant, run date) that raised an error
 skipped_months = []  # (tenant, run date) with no customers to segment
 
 for tenant_db in tenants:
-    print(f"Processing tenant: {tenant_db}")
+    source = TENANT_SOURCE[tenant_db]
+    print(f"Processing tenant: {tenant_db} (source: {source})")
     client = None
 
     try:
+        if source not in SOURCE_TABLES:
+            raise ValueError(f"more than one commerce source connected ({source}); "
+                             "their customers can't be merged yet")
         client = get_clickhouse_client(tenant_db)
 
-        missing = [t for t in SOURCE_TABLES if not int(client.command(f'EXISTS TABLE {t}'))]
+        missing = [t for t in SOURCE_TABLES[source] if not int(client.command(f'EXISTS TABLE {t}'))]
         if missing:
             raise ValueError(f"{missing} do not exist yet (source data not loaded)")
 
@@ -640,10 +824,16 @@ for tenant_db in tenants:
         if len(run_dates) > 1:
             print(f"  Backfilling months with no rows yet: {[str(d) for d in run_dates[:-1]]}")
 
+        # BlinkCo: read and clean the orders once, then cut each month from them
+        blinko = build_blinko_table(client) if source == 'blinkco' else None
+
         tenant_failed = False
         for run_date in run_dates:
             try:
-                customers, orders, carts = load_tenant_data(client, run_date)
+                if blinko is None:
+                    customers, orders, carts = load_tenant_data(client, run_date)
+                else:
+                    customers, orders, carts = load_tenant_data_blinko(client, blinko, run_date)
                 print(f"  [{run_date}] {customers.shape[0]} customers, {orders.shape[0]} orders, "
                       f"{carts.shape[0]} abandoned checkouts found")
 
@@ -652,7 +842,9 @@ for tenant_db in tenants:
                     skipped_months.append((tenant_db, str(run_date)))
                     continue
 
-                segments = build_segments(build_customer_features(customers, orders, carts, run_date), run_date)
+                features = build_customer_features(customers, orders, carts, run_date,
+                                                   has_consent=(source != 'blinkco'))
+                segments = build_segments(features, run_date)
                 print_segment_summary(segments)
 
                 write_segments(client, run_date, segments)

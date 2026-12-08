@@ -321,7 +321,11 @@ def get_clickhouse_client(database):
     )
 
 # %%
-## List of tenants with Shopify connection status 'connected', and their time zones
+## List of tenants with a connected commerce source (Shopify or BlinkCo), and their time zones
+
+# The commerce sources these pipelines read orders and customers from
+# (data_sources.source_id -> name). A tenant can connect many sources; only these count.
+COMMERCE_SOURCES = {1: 'shopify', 8: 'blinkco'}
 
 # --- Establish connection ---
 conn = psycopg2.connect(
@@ -337,31 +341,155 @@ conn = psycopg2.connect(
 query = f'''
 SELECT
     t.tenant_id,
-    t.tenant_name,
     REPLACE(t.tenant_name, ' ', '_') || '_' || t.tenant_id AS schema_name,
-    t.created_at,
-    -- Shopify source's own time zone first, then the tenant's
-    COALESCE(NULLIF(tp.timezone_name, ''), NULLIF(t.timezone, '')) AS timezone,
-    tp.source_connection_status AS shopify_connection_status
+    tp.source_id,
+    -- the source's own time zone first, then the tenant's
+    COALESCE(NULLIF(tp.timezone_name, ''), NULLIF(t.timezone, '')) AS timezone
 FROM "{PG_SCHEMA}".tenants t
-LEFT JOIN "{PG_SCHEMA}".tenant_properties tp
+JOIN "{PG_SCHEMA}".tenant_properties tp
     ON tp.tenant_id = t.tenant_id
-   AND tp.source_id = (
-        SELECT source_id
-        FROM "{PG_SCHEMA}".data_sources
-        WHERE source_id = 1
-   );
+WHERE tp.source_id IN ({', '.join(str(s) for s in COMMERCE_SOURCES)})
+  AND tp.source_connection_status = 'connected';
 '''
 
 tenants = pd.read_sql_query(query, conn)
 
 conn.close()
 
-tenants = tenants[tenants['shopify_connection_status'] == 'connected'].copy()
-tenants = dict(zip(tenants['schema_name'], tenants['timezone']))  # {schema_name: time zone}
+# tenant_properties can hold duplicate rows (seen in prod)
+tenants = tenants.drop_duplicates(['schema_name', 'source_id'])
+# {schema_name: 'shopify' | 'blinkco'}; a tenant with both gets e.g. 'blinkco+shopify'
+# and is failed in the main loop until its two customer bases can be merged.
+TENANT_SOURCE = {db: '+'.join(sorted(COMMERCE_SOURCES[s] for s in ids))
+                 for db, ids in tenants.groupby('schema_name', sort=False)['source_id']}
+# {schema_name: time zone}, the first one set if a tenant has several rows
+tenants = {db: (tz.dropna().iloc[0] if tz.notna().any() else None)
+           for db, tz in tenants.groupby('schema_name', sort=False)['timezone']}
 
-print(f"Found {len(tenants)} tenants with Shopify connection status 'connected'.")
-print(tenants)
+print(f"Found {len(tenants)} tenants with a connected commerce source.")
+print(TENANT_SOURCE)
+
+# %%
+## BlinkCo source: one cleaned order table, built in memory
+
+import re
+
+# A BlinkCo order carries no customer id, so a customer is identified by the
+# phone number on the order. blinkco_order_list_transformed has one row per
+# order LINE with the order's fields (total, status, ...) repeated on every
+# line: order-level values are taken once per order, never summed over lines.
+BLINKCO_ORDERS = 'blinkco_order_list_transformed'
+BLINKCO_CARTS = 'blinkco_abandoned_carts_transformed'
+BLINKCO_MENU = 'blinkco_menu_transformed'
+BLINKCO_PLACEHOLDER_EMAIL = '@blinkco.io'  # filled in by BlinkCo when the customer gives no email
+BLINKCO_TEST_REASON = 'test order'         # reject_reason of test orders (compared in lower case)
+BLINKCO_REQUIRED_COLS = ['order_id', 'customer_name', 'customer_phone', 'status', 'reject_reason',
+                         'order_time', 'total', 'item_id', 'item_quantity', 'inserted_at']
+BLINKCO_OPTIONAL_COLS = ['customer_email', 'total_discount_amount', 'promo_discount', 'channel']
+BLINKCO_ORDER_LEVEL = ['order_id', 'customer_id', 'customer_name', 'phone', 'email',
+                       'order_time', 'status', 'total', 'discount', 'channel']
+BLINKCO_EMAIL_RE = r'^[^@\s]+@[^@\s]+\.[^@\s]+$'
+
+
+def blinko_phone_id(phone):
+    """Customer id from a phone number: its digits as an integer, so it fits the
+    UInt64 id columns. Local Pakistani formats (03..., 3...) become 92... so a
+    number always gets the same id. None if there aren't 7-15 digits."""
+    digits = re.sub(r'\D', '', '' if phone is None else str(phone))
+    if digits.startswith('00'):
+        digits = digits[2:]
+    if len(digits) == 11 and digits.startswith('03'):
+        digits = '92' + digits[1:]
+    elif len(digits) == 10 and digits.startswith('3'):
+        digits = '92' + digits
+    return int(digits) if 7 <= len(digits) <= 15 else None
+
+
+def blinko_naive_utc(values):
+    """Timestamps as tz-naive UTC (ClickHouse stores UTC)."""
+    ts = pd.to_datetime(values)
+    return ts.dt.tz_convert('UTC').dt.tz_localize(None) if ts.dt.tz is not None else ts
+
+
+def build_blinko_table(client):
+    """The tenant's BlinkCo orders as one cleaned table: one row per order line,
+    with the order-level columns repeated (an order with no line keeps one row
+    with no item).
+    - Each order as of its latest load: order fields come from its most recent
+      row. BlinkCo leaves rows from earlier loads current (closed_at NULL), with
+      no item and an old status, so those are dropped.
+    - Test orders are dropped, and so are orders without a usable phone.
+    - customer_id = blinko_phone_id(phone); phone = '+' + those digits.
+    - email = the real email on the order; BlinkCo placeholders are blanked.
+    - order_time is tz-naive UTC; status is upper case (DELIVERED, REJECTED, ...).
+    - discount = total_discount_amount, else promo_discount; channel = sales channel."""
+    have = set(client.query_df(f"""
+        SELECT name FROM system.columns
+        WHERE database = currentDatabase() AND table = '{BLINKCO_ORDERS}'
+    """).get('name', []))
+    missing = [c for c in BLINKCO_REQUIRED_COLS if c not in have]
+    if missing:
+        raise ValueError(f"{BLINKCO_ORDERS} is missing required columns: {missing}")
+    cols = BLINKCO_REQUIRED_COLS + [c for c in BLINKCO_OPTIONAL_COLS if c in have]
+    rows = client.query_df(f"SELECT {', '.join(cols)} FROM {BLINKCO_ORDERS} WHERE closed_at IS NULL")
+    if not len(rows.columns):
+        rows = pd.DataFrame(columns=cols)
+    for c in BLINKCO_OPTIONAL_COLS:
+        if c not in rows.columns:
+            rows[c] = None
+    rows = rows.sort_values('inserted_at', kind='stable')
+
+    # Order level: the most recent row of each order
+    orders = rows.groupby('order_id', sort=False).tail(1).copy()
+    orders['status'] = orders['status'].fillna('').astype(str).str.strip().str.upper()
+    is_test = orders['reject_reason'].fillna('').astype(str).str.strip().str.lower() == BLINKCO_TEST_REASON
+    orders['customer_id'] = orders['customer_phone'].map(blinko_phone_id)
+    orders = orders[~is_test & orders['customer_id'].notna()].copy()
+    orders['customer_id'] = orders['customer_id'].astype('int64')
+    orders['phone'] = '+' + orders['customer_id'].astype(str)
+    email = orders['customer_email'].fillna('').astype(str).str.strip().str.lower()
+    real_email = email.str.match(BLINKCO_EMAIL_RE) & ~email.str.endswith(BLINKCO_PLACEHOLDER_EMAIL)
+    orders['email'] = email.where(real_email, '')
+    orders['order_time'] = blinko_naive_utc(orders['order_time'])
+    orders['total'] = pd.to_numeric(orders['total'], errors='coerce').fillna(0.0).astype(float)
+    orders['discount'] = (pd.to_numeric(orders['total_discount_amount'], errors='coerce')
+                          .fillna(pd.to_numeric(orders['promo_discount'], errors='coerce'))
+                          .fillna(0.0).astype(float))
+    orders['channel'] = orders['channel'].fillna('unknown').astype(str)
+    orders = orders[BLINKCO_ORDER_LEVEL]
+
+    # Line level: rows that carry an item, one per (order, item), latest kept
+    item = rows['item_id'].fillna('').astype(str).str.strip()
+    lines = (rows[item != ''].assign(item_id=item[item != ''])
+             .drop_duplicates(['order_id', 'item_id'], keep='last')
+             [['order_id', 'item_id', 'item_quantity']])
+
+    table = orders.merge(lines, on='order_id', how='left')
+    table['order_id'] = pd.to_numeric(table['order_id'], errors='coerce').astype('int64')
+    table['item_id'] = pd.to_numeric(table['item_id'], errors='coerce')
+    table['item_quantity'] = pd.to_numeric(table['item_quantity'], errors='coerce').fillna(0).astype(int)
+    return table.reset_index(drop=True)
+
+
+def blinko_orders(table):
+    """One row per order, with the order-level columns of `build_blinko_table`."""
+    return table.drop_duplicates('order_id')[BLINKCO_ORDER_LEVEL].reset_index(drop=True)
+
+
+def blinko_customers(orders):
+    """One row per customer (phone) from their orders: first order time as the
+    created time, the name on their latest order, their latest real email."""
+    o = orders.sort_values('order_time', kind='stable')
+    by_customer = o.groupby('customer_id')
+    customers = pd.DataFrame({
+        'created_at': by_customer['order_time'].min(),
+        'customer_name': by_customer['customer_name'].last(),
+        'phone': by_customer['phone'].first(),
+        'email': o[o['email'] != ''].groupby('customer_id')['email'].last(),
+    })
+    customers['customer_name'] = customers['customer_name'].fillna('').astype(str).str.strip()
+    customers['email'] = customers['email'].fillna('')
+    return customers.rename_axis('customer_id').reset_index()
 
 # %%
 ## Set the run date to the first day of the current month
@@ -514,6 +642,34 @@ def load_tenant_data(client, tz, run_date):
     orders['gross_spend'] = orders['gross_spend'].fillna(0.0).astype(float)
 
     return customers, orders.reset_index(drop=True), refunds
+
+
+def load_tenant_data_blinko(table, tz, run_date):
+    """BlinkCo version of load_tenant_data, from the cleaned table of
+    build_blinko_table, in tenant-local time. Customers are the phones whose
+    first order was before local midnight of `run_date` (created at that first
+    order); orders are theirs from ORDERS_START_DATE up to then, one row per
+    order. Rejected orders are excluded (like Shopify's cancelled ones), and
+    gross spend is the order total, counted once. BlinkCo has no refunds, so
+    the refunds frame is empty and net spend equals gross spend."""
+    orders = blinko_orders(table)
+    orders['order_time'] = to_local(orders['order_time'], tz)
+    orders = orders[orders['order_time'] < pd.Timestamp(run_date)]
+    first = orders.groupby('customer_id')['order_time'].min()
+    customers = pd.DataFrame({'customer_system_shopify_id': first.index, 'created_at': first.values})
+    kept = orders[(orders['status'] != 'REJECTED') &
+                  (orders['order_time'] >= pd.Timestamp(ORDERS_START_DATE))]
+    orders = pd.DataFrame({
+        'customer_system_shopify_id': kept['customer_id'],
+        'order_system_shopify_id': kept['order_id'],
+        'order_status': kept['status'],
+        'order_created_at': kept['order_time'],
+        'gross_spend': kept['total'],
+    }).reset_index(drop=True)
+    refunds = pd.DataFrame({'order_system_shopify_id': pd.Series(dtype='int64'),
+                            'refund_created_at': pd.Series(dtype='datetime64[ns]'),
+                            'refund_amount': pd.Series(dtype=float)})
+    return customers, orders, refunds
 
 # %%
 ## Point-in-time spend
@@ -717,8 +873,10 @@ def actual_t0(orders, run_date):
 # %%
 ## Forecasting and writing predictions for every connected tenant
 
-SOURCE_TABLES = ('shopify_customers_transformed', 'shopify_orders_transformed',
-                 'shopify_sales_analytics_reporting')
+# The source tables each commerce source needs
+SOURCE_TABLES = {'shopify': ('shopify_customers_transformed', 'shopify_orders_transformed',
+                             'shopify_sales_analytics_reporting'),
+                 'blinkco': (BLINKCO_ORDERS,)}
 
 
 def write_predictions(client, run_date, predictions):
@@ -762,15 +920,19 @@ failed_months = []   # (tenant, run date) that raised an error
 skipped_months = []  # (tenant, run date) without enough data to train on
 
 for tenant_db, tz in tenants.items():
-    print(f"Processing tenant: {tenant_db}")
+    source = TENANT_SOURCE[tenant_db]
+    print(f"Processing tenant: {tenant_db} (source: {source})")
     client = None
 
     try:
+        if source not in SOURCE_TABLES:
+            raise ValueError(f"more than one commerce source connected ({source}); "
+                             "their customers can't be merged yet")
         if not tz:
             raise ValueError("no time zone set in tenant_properties.timezone_name or tenants.timezone")
         client = get_clickhouse_client(tenant_db)
 
-        missing = [t for t in SOURCE_TABLES if not int(client.command(f'EXISTS TABLE {t}'))]
+        missing = [t for t in SOURCE_TABLES[source] if not int(client.command(f'EXISTS TABLE {t}'))]
         if missing:
             raise ValueError(f"{missing} do not exist yet (source data not loaded)")
 
@@ -781,10 +943,16 @@ for tenant_db, tz in tenants.items():
         if len(run_dates) > 1:
             print(f"  Backfilling months with no rows yet: {[str(d) for d in run_dates[:-1]]}")
 
+        # BlinkCo: read and clean the orders once, then cut each month from them
+        blinko = build_blinko_table(client) if source == 'blinkco' else None
+
         tenant_failed = False
         for run_date in run_dates:
             try:
-                customers, orders, refunds = load_tenant_data(client, tz, run_date)
+                if blinko is None:
+                    customers, orders, refunds = load_tenant_data(client, tz, run_date)
+                else:
+                    customers, orders, refunds = load_tenant_data_blinko(blinko, tz, run_date)
                 print(f"\n  [{run_date}] {len(customers)} customers, {len(orders)} orders, "
                       f"{len(refunds)} refunds found (time zone {tz})")
 
