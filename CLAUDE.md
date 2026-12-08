@@ -41,6 +41,10 @@ The same scripts run on both servers; every environment-specific value comes fro
 - `PG_SCHEMA`: Postgres schema for the tenant query (`dev_datatram` / `prod_datatram`). Must be a plain identifier.
 - `DATATRAM_BASE_URL`: 03's Datatram API URL (`https://dev.datatram.ai` / `https://app.datatram.ai`). If unset, 03 falls back to the `datatram-base-url` Vault secrets, then stops.
 
+## 03's list refresh: how it authenticates to Datatram
+
+The list refresh runs with no user, so it has no session. It calls job-only routes, `POST /api/internal/ds-lists/upload` (new list) and `POST /api/internal/ds-lists/update` (replace a list's file), and signs every request with its own Ed25519 private key, Vault secret `datatram-ds-list-job-private-key` (PEM). datatram-be holds only the public key (`datatram-ds-list-job-public-key`) and checks it in `services/auth/ds_list_job.py`. `job_token()` makes a fresh JWT per request (`typ` `ds-list-job+jwt`, EdDSA) with `iss` `datatram-ds-list-job`, `aud` = `DATATRAM_BASE_URL` (must equal the backend's `datatram_frontend_base_url`), `iat`/`exp` 60 s apart (the backend refuses more than 120 s), a random `jti` (single use), `action` (`upload`/`update`), `tenant_id`, `custom_list_id` for an update, and `body_sha256` of the CSV sent. The backend sets the list type (`data science`) and the owner (the tenant's first active admin) itself, and refuses to update any list that isn't a data-science list. The old API keys (`api_keys` table) no longer exist.
+
 `DEPLOY_ENV` and `PG_SCHEMA` are read by `required_env()` in the Vault cell, so a script stops before touching any database if either is missing. Credentials and the Prometheus endpoint/auth also come from `.env`/Vault. Never hard-code an environment-specific value; add a new `.env` variable instead, in all five scripts.
 
 ## Running

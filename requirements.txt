@@ -18,4 +18,5 @@ clickhouse-connect
 hvac>=1.1              # read_secret_version(raise_on_deleted_version=...)
 python-dotenv
 requests>=2.31
+pyjwt[crypto]>=2.8     # 03: Ed25519-signed tokens for the Datatram list routes
 psutil>=5.9             # Per-run peak resident-memory metric
