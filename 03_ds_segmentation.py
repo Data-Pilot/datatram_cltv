@@ -231,9 +231,12 @@ class PipelineMetrics:
 pipeline_metrics = PipelineMetrics("segmentation")
 
 import csv
+import hashlib
 import io
 import os
 import re
+import secrets
+import time
 import warnings
 from datetime import datetime, timedelta, date
 from dateutil.relativedelta import relativedelta
@@ -246,6 +249,7 @@ import clickhouse_connect
 import hvac
 from hvac.exceptions import InvalidPath
 from dotenv import load_dotenv
+import jwt
 
 pd.set_option('display.max_columns', None)
 
@@ -882,9 +886,16 @@ if skipped_months:
 ## Refresh Datatram/MinIO segment lists from ds_segmentation
 
 LIST_TYPE = "data science"
-UPLOAD_ENDPOINT = "/api/engagements/upload-list"
-UPDATE_ENDPOINT = "/api/engagements/update-custom-list"
+# Job-only routes: no user session, each request carries a signed one-time token (below).
+UPLOAD_ENDPOINT = "/api/internal/ds-lists/upload"
+UPDATE_ENDPOINT = "/api/internal/ds-lists/update"
 REQUEST_TIMEOUT_SECONDS = 300
+
+# The job signs every request with its Ed25519 private key (Vault); datatram-be holds
+# only the public key. Token claims and checks: datatram-be services/auth/ds_list_job.py.
+JOB_TOKEN_ISSUER = "datatram-ds-list-job"
+JOB_TOKEN_TYPE = "ds-list-job+jwt"
+JOB_TOKEN_LIFETIME_SECONDS = 60  # the backend refuses anything longer than 120
 
 EMAIL = "email"
 FIRST_NAME = "first_name"
@@ -961,25 +972,36 @@ def tenant_id_from_schema_name(schema_name):
     return int(str(schema_name).rsplit("_", 1)[1])
 
 
-def resolve_api_key(conn, schema, tenant_id):
-    query = sql.SQL("""
-        SELECT u.user_id, k.hashed_api_key
-        FROM {schema}.api_keys k
-        JOIN {schema}.users u ON u.user_id = k.user_id
-        WHERE u.tenant_id = %s
-          AND u.is_active = TRUE
-        ORDER BY (u.role_name = 'admin') DESC, k.created_at DESC
-        LIMIT 1
-    """).format(schema=sql.Identifier(schema))
+def load_job_signing_key():
+    """The job's Ed25519 private key (PEM) from Vault. Never printed or logged."""
+    try:
+        pem = str(get_secret(vault, vault_mount, "datatram_ds_list_job_private_key")).strip()
+    except KeyError:
+        raise RuntimeError("Vault secret datatram-ds-list-job-private-key is missing; the list refresh cannot sign its requests")
+    if "PRIVATE KEY" not in pem:
+        raise RuntimeError("Vault secret datatram-ds-list-job-private-key is not a PEM private key")
+    return pem
 
-    with conn.cursor() as cur:
-        cur.execute(query, (tenant_id,))
-        row = cur.fetchone()
 
-    if not row:
-        raise RuntimeError(f"No active API key found for tenant_id={tenant_id}")
+JOB_SIGNING_KEY = load_job_signing_key()
 
-    return int(row[0]), row[1]
+
+def job_token(action, tenant_id, file_bytes, custom_list_id=None):
+    """A one-time token for one request: this action, this tenant (and list), this exact file."""
+    now = int(time.time())
+    claims = {
+        "iss": JOB_TOKEN_ISSUER,
+        "aud": DATATRAM_BASE_URL,
+        "iat": now,
+        "exp": now + JOB_TOKEN_LIFETIME_SECONDS,
+        "jti": secrets.token_urlsafe(24),
+        "action": action,
+        "tenant_id": int(tenant_id),
+        "body_sha256": hashlib.sha256(file_bytes).hexdigest(),
+    }
+    if custom_list_id is not None:
+        claims["custom_list_id"] = int(custom_list_id)
+    return jwt.encode(claims, JOB_SIGNING_KEY, algorithm="EdDSA", headers={"typ": JOB_TOKEN_TYPE})
 
 
 def find_list(conn, schema, tenant_id, normalized_name):
@@ -1086,10 +1108,10 @@ def to_csv_bytes(contacts, headers):
     return buffer.getvalue().encode("utf-8")
 
 
-def post_form(endpoint, api_key, data, file_name, file_bytes):
+def post_form(endpoint, token, data, file_name, file_bytes):
     response = requests.post(
         DATATRAM_BASE_URL + endpoint,
-        headers={"Authorization": f"Bearer {api_key}"},
+        headers={"Authorization": f"Bearer {token}"},
         data=data,
         files={"file": (file_name, file_bytes, "text/csv")},
         timeout=REQUEST_TIMEOUT_SECONDS,
@@ -1153,13 +1175,11 @@ def load_segment_contacts(client):
     """)
 
 
-def create_list(api_key, tenant_id, user_id, list_name, contacts, headers, file_name, file_bytes):
+def create_list(tenant_id, list_name, headers, file_name, file_bytes):
+    # The backend sets the list type ("data science") and the owner (the tenant's admin).
     data = [
         ("tenant_id", str(tenant_id)),
-        ("user_id", str(user_id)),
         ("list_name", list_name),
-        ("list_type", LIST_TYPE),
-        ("members", str(len(contacts))),
         ("email_address", headers[EMAIL]),
         ("first_name", headers.get(FIRST_NAME, "")),
         ("last_name", headers.get(LAST_NAME, "")),
@@ -1168,16 +1188,18 @@ def create_list(api_key, tenant_id, user_id, list_name, contacts, headers, file_
         ("tags", "auto-refresh"),
     ]
 
-    return post_form(UPLOAD_ENDPOINT, api_key, data, file_name, file_bytes)
+    token = job_token("upload", tenant_id, file_bytes)
+    return post_form(UPLOAD_ENDPOINT, token, data, file_name, file_bytes)
 
 
-def replace_list(api_key, tenant_id, custom_list_id, file_name, file_bytes):
+def replace_list(tenant_id, custom_list_id, file_name, file_bytes):
     data = [
         ("tenant_id", str(tenant_id)),
         ("custom_list_id", str(custom_list_id)),
     ]
 
-    return post_form(UPDATE_ENDPOINT, api_key, data, file_name, file_bytes)
+    token = job_token("update", tenant_id, file_bytes, custom_list_id=custom_list_id)
+    return post_form(UPDATE_ENDPOINT, token, data, file_name, file_bytes)
 
 
 def refresh_segment_lists_for_tenant(tenant_db):
@@ -1196,8 +1218,6 @@ def refresh_segment_lists_for_tenant(tenant_db):
 
     with datatram_pg_conn() as pg_conn:
         pg_conn.set_session(readonly=True)
-
-        user_id, api_key = resolve_api_key(pg_conn, db_schema, tenant_id)
 
         for segment_col, list_name in SEGMENT_LISTS.items():
             existing = find_list(
@@ -1245,7 +1265,6 @@ def refresh_segment_lists_for_tenant(tenant_db):
 
             if existing:
                 replace_list(
-                    api_key=api_key,
                     tenant_id=tenant_id,
                     custom_list_id=existing["custom_list_id"],
                     file_name=file_name,
@@ -1256,11 +1275,8 @@ def refresh_segment_lists_for_tenant(tenant_db):
 
             else:
                 create_list(
-                    api_key=api_key,
                     tenant_id=tenant_id,
-                    user_id=user_id,
                     list_name=list_name,
-                    contacts=contacts,
                     headers=headers,
                     file_name=file_name,
                     file_bytes=csv_bytes,
